@@ -1,0 +1,31 @@
+
+# Python virtual environment
+backend/venv/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Local vector database
+backend/qdrant_data/
+
+# Uploaded documents (may contain private information)
+backend/uploads/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Frontend dependencies
+frontend/node_modules/
+
+# Frontend build output
+frontend/dist/
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
