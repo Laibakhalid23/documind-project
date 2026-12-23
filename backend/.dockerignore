@@ -1,0 +1,12 @@
+
+venv/
+__pycache__/
+*.py[cod]
+*.pyd
+.env
+.env.*
+qdrant_data/
+uploads/
+documind.db
+.git/
+.pytest_cache/
