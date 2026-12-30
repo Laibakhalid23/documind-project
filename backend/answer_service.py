@@ -1,14 +1,89 @@
-import re
+
 import os
 import json
+import time
+import logging
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors
 
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+# Retry configuration
+MAX_RETRIES = 4
+INITIAL_RETRY_DELAY = 2
+
+RETRYABLE_STATUS_CODES = {
+    429,  # Rate limit
+    500,  # Internal server error
+    502,  # Bad gateway
+    503,  # Service unavailable
+    504,  # Gateway timeout
+}
+
+
+def generate_content_with_retry(
+    client,
+    **kwargs,
+):
+    """
+    Generate Gemini content with automatic retries for temporary errors.
+
+    Retries HTTP 429, 500, 502, 503 and 504 errors.
+    Uses exponential backoff: 2, 4 and 8 seconds.
+    """
+
+    for attempt in range(MAX_RETRIES):
+        try:
+            return client.models.generate_content(**kwargs)
+
+        except errors.APIError as error:
+
+            status_code = (
+                getattr(error, "code", None)
+                or getattr(error, "status_code", None)
+            )
+
+            try:
+                status_code = int(status_code)
+            except (TypeError, ValueError):
+                status_code = None
+
+            # Do not retry permanent or unknown API errors.
+            if status_code not in RETRYABLE_STATUS_CODES:
+                raise
+
+            # No retries left.
+            if attempt == MAX_RETRIES - 1:
+                logger.error(
+                    "Gemini request failed after %s attempts. "
+                    "Status code: %s",
+                    MAX_RETRIES,
+                    status_code,
+                )
+                raise
+
+            delay = INITIAL_RETRY_DELAY * (2 ** attempt)
+
+            logger.warning(
+                "Gemini temporarily unavailable. "
+                "Status: %s. Attempt %s/%s. "
+                "Retrying in %s seconds.",
+                status_code,
+                attempt + 1,
+                MAX_RETRIES,
+                delay,
+            )
+
+            time.sleep(delay)
+
+    raise RuntimeError("Gemini request failed unexpectedly.")
 
 
 def generate_answer(
@@ -69,7 +144,8 @@ ANSWER:
     client = genai.Client(api_key=api_key)
 
     try:
-        response = client.models.generate_content(
+        response = generate_content_with_retry(
+            client,
             model=GEMINI_MODEL,
             contents=prompt,
         )
@@ -135,7 +211,8 @@ CLAIMS AND EVIDENCE:
 {json.dumps(verification_input, ensure_ascii=False)}
 """
 
-    response = client.models.generate_content(
+    response = generate_content_with_retry(
+        client,
         model=GEMINI_MODEL,
         contents=prompt,
         config={
@@ -160,6 +237,7 @@ CLAIMS AND EVIDENCE:
     verification_by_index = {}
 
     for item in verification_results:
+
         if not isinstance(item, dict):
             raise ValueError("Invalid verification item.")
 
@@ -287,7 +365,9 @@ USER QUESTION:
     client = genai.Client(api_key=api_key)
 
     try:
-        response = client.models.generate_content(
+        # First Gemini call: answer generation.
+        response = generate_content_with_retry(
+            client,
             model=GEMINI_MODEL,
             contents=prompt,
             config={
@@ -402,7 +482,10 @@ USER QUESTION:
 
         # Reject the response if Gemini generated invalid citations
         # or unsupported highlight passages.
-        if invalid_citation or len(validated_citations) != len(citations):
+        if (
+            invalid_citation
+            or len(validated_citations) != len(citations)
+        ):
             return {
                 "answer": (
                     "I couldn't reliably identify the exact supporting "
@@ -411,7 +494,7 @@ USER QUESTION:
                 "citations": [],
             }
 
-        # Verify claims against the complete original evidence.
+        # Second Gemini call: verify claims against complete evidence.
         verified_citations = verify_citations(
             client,
             validated_citations,

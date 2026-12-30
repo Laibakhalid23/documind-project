@@ -4,17 +4,26 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import psycopg
+from psycopg.rows import dict_row
+
+
 
 # --------------------------------------------------
 # Database Configuration
 # --------------------------------------------------
 
 BASE_DIR = Path(__file__).resolve().parent
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+
 DATABASE_PATH = Path(
     os.getenv("DOCUMIND_DB_PATH", str(BASE_DIR / "documind.db"))
 )
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+USE_POSTGRES = bool(DATABASE_URL)
 
 
 class DuplicateDocumentError(Exception):
@@ -29,126 +38,201 @@ class DuplicateUserError(Exception):
 # Database Connection
 # --------------------------------------------------
 
+class DatabaseConnection:
+    """Small compatibility layer for SQLite and PostgreSQL."""
+
+    def __init__(self, connection, is_postgres=False):
+        self.connection = connection
+        self.is_postgres = is_postgres
+
+    def execute(self, query, parameters=()):
+        if self.is_postgres:
+            query = query.replace("?", "%s")
+
+        return self.connection.execute(query, parameters)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            if exc_type is not None:
+                self.connection.rollback()
+            else:
+                self.connection.commit()
+        finally:
+            self.connection.close()
+
+        return False
+
+
 def get_connection():
+    if USE_POSTGRES:
+        connection = psycopg.connect(
+            DATABASE_URL,
+            row_factory=dict_row,
+            connect_timeout=10
+        )
+
+        return DatabaseConnection(connection, is_postgres=True)
+
     connection = sqlite3.connect(DATABASE_PATH)
     connection.row_factory = sqlite3.Row
-    return connection
+
+    return DatabaseConnection(connection)
 
 
 # --------------------------------------------------
 # Initialize Database Tables and Migrations
 # --------------------------------------------------
 
+
 def initialize_document_store():
-    """
-    Initialize users and documents tables.
-
-    Safely migrates existing databases:
-    - Adds user_id to older documents tables.
-    - Preserves existing document records.
-    - Removes the previous global content-hash uniqueness rule.
-    - Creates user-specific document duplicate protection.
-
-    Existing documents retain user_id = NULL until explicitly assigned.
-    """
+    """Initialize database tables for SQLite or PostgreSQL."""
 
     with get_connection() as connection:
 
-        # ------------------------------------------
-        # Users Table
-        # ------------------------------------------
+        if USE_POSTGRES:
 
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                email TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-
-        # ------------------------------------------
-        # Documents Table
-        # ------------------------------------------
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS documents (
-                document_id TEXT PRIMARY KEY,
-                filename TEXT NOT NULL,
-                total_pages INTEGER NOT NULL,
-                total_chunks INTEGER NOT NULL,
-                uploaded_at TEXT NOT NULL
-            )
-        """)
-
-        columns = {
-            row["name"]
-            for row in connection.execute(
-                "PRAGMA table_info(documents)"
-            ).fetchall()
-        }
-
-        if "content_hash" not in columns:
+            # PostgreSQL: Users
             connection.execute("""
-                ALTER TABLE documents
-                ADD COLUMN content_hash TEXT
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
             """)
 
-        if "user_id" not in columns:
+            # PostgreSQL: Documents
             connection.execute("""
-                ALTER TABLE documents
-                ADD COLUMN user_id TEXT REFERENCES users(user_id)
+                CREATE TABLE IF NOT EXISTS documents (
+                    document_id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    total_pages INTEGER NOT NULL,
+                    total_chunks INTEGER NOT NULL,
+                    uploaded_at TEXT NOT NULL,
+                    content_hash TEXT,
+                    user_id TEXT REFERENCES users(user_id)
+                )
             """)
 
-        # ------------------------------------------
-        # Migrate Previous Duplicate Detection
-        # ------------------------------------------
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_documents_user_content_hash
+                ON documents(user_id, content_hash)
+                WHERE content_hash IS NOT NULL
+                  AND user_id IS NOT NULL
+            """)
 
-        # The old index enforced global uniqueness.
-        # We now enforce uniqueness separately for each user.
-        connection.execute("""
-            DROP INDEX IF EXISTS idx_documents_content_hash
-        """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_documents_user_id
+                ON documents(user_id)
+            """)
 
-        connection.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS
-            idx_documents_user_content_hash
-            ON documents(user_id, content_hash)
-            WHERE content_hash IS NOT NULL
-              AND user_id IS NOT NULL
-        """)
+            # PostgreSQL: Notifications
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS notifications (
+                    notification_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(user_id)
+                        ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    notification_type TEXT NOT NULL DEFAULT 'info',
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+            """)
 
-        # Useful index for retrieving each user's documents.
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS
-            idx_documents_user_id
-            ON documents(user_id)
-        """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_notifications_user_created
+                ON notifications(user_id, created_at DESC)
+            """)
 
+        else:
 
-        # ------------------------------------------
-        # Notifications Table
-        # ------------------------------------------
+            # SQLite: Users
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
 
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS notifications (
-                notification_id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL REFERENCES users(user_id)
-                    ON DELETE CASCADE,
-                title TEXT NOT NULL,
-                message TEXT NOT NULL,
-                notification_type TEXT NOT NULL DEFAULT 'info',
-                is_read INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            )
-        """)
+            # SQLite: Documents
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS documents (
+                    document_id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    total_pages INTEGER NOT NULL,
+                    total_chunks INTEGER NOT NULL,
+                    uploaded_at TEXT NOT NULL
+                )
+            """)
 
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS
-            idx_notifications_user_created
-            ON notifications(user_id, created_at DESC)
-        """)
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(documents)"
+                ).fetchall()
+            }
+
+            if "content_hash" not in columns:
+                connection.execute("""
+                    ALTER TABLE documents
+                    ADD COLUMN content_hash TEXT
+                """)
+
+            if "user_id" not in columns:
+                connection.execute("""
+                    ALTER TABLE documents
+                    ADD COLUMN user_id TEXT REFERENCES users(user_id)
+                """)
+
+            connection.execute("""
+                DROP INDEX IF EXISTS idx_documents_content_hash
+            """)
+
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_documents_user_content_hash
+                ON documents(user_id, content_hash)
+                WHERE content_hash IS NOT NULL
+                  AND user_id IS NOT NULL
+            """)
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_documents_user_id
+                ON documents(user_id)
+            """)
+
+            # SQLite: Notifications
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS notifications (
+                    notification_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(user_id)
+                        ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    notification_type TEXT NOT NULL DEFAULT 'info',
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_notifications_user_created
+                ON notifications(user_id, created_at DESC)
+            """)
+
 
 
 # --------------------------------------------------
@@ -195,7 +279,7 @@ def create_user(
                 ),
             )
 
-    except sqlite3.IntegrityError as exc:
+    except (sqlite3.IntegrityError, psycopg.IntegrityError) as exc:
         existing_user = get_user_by_email(normalized_email)
 
         if existing_user:
@@ -224,7 +308,7 @@ def get_user_by_email(email: str):
             """
             SELECT *
             FROM users
-            WHERE email = ? COLLATE NOCASE
+            WHERE email = ? 
             """,
             (normalized_email,),
         ).fetchone()
@@ -332,7 +416,7 @@ def save_document(
                 ),
             )
 
-    except sqlite3.IntegrityError as exc:
+    except (sqlite3.IntegrityError, psycopg.IntegrityError) as exc:
         existing_document = get_document_by_hash(
             content_hash,
             user_id,
@@ -386,8 +470,7 @@ def get_all_documents(
             )
 
             query += """
-                AND filename LIKE ? ESCAPE '\\'
-                COLLATE NOCASE
+                AND LOWER(filename) LIKE LOWER(?) ESCAPE '\\'
             """
 
             parameters.append(f"%{escaped_search}%")

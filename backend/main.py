@@ -6,12 +6,18 @@ import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
 from uuid import UUID, uuid4
 
 import aiofiles
 import jwt
+import tempfile
 
-from dotenv import load_dotenv
 from fastapi import (
     Depends,
     FastAPI,
@@ -21,7 +27,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
 from pwdlib import PasswordHash
@@ -67,6 +73,14 @@ from document_store import (
     delete_notification,
 )
 
+from storage_service import (
+    is_cloud_storage_enabled,
+    build_storage_path,
+    upload_pdf as upload_pdf_to_storage,
+    download_pdf as download_pdf_from_storage,
+    delete_pdf as delete_pdf_from_storage,
+)
+
 
 # --------------------------------------------------
 # Logging
@@ -79,10 +93,6 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------
 # Configuration
 # --------------------------------------------------
-
-
-BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
 
 UPLOAD_DIR = Path(
     os.getenv("DOCUMIND_UPLOAD_DIR", str(BASE_DIR / "uploads"))
@@ -574,6 +584,7 @@ def change_password(
 # Upload PDF
 # --------------------------------------------------
 
+
 @app.post("/upload")
 async def upload_pdf(
     file: UploadFile = File(...),
@@ -596,16 +607,22 @@ async def upload_pdf(
     stored_filename = f"{document_id}_{safe_filename}"
     file_path = UPLOAD_DIR / stored_filename
 
+    user_id = str(current_user["user_id"])
+    cloud_storage = is_cloud_storage_enabled()
+    storage_path = build_storage_path(
+        user_id,
+        document_id,
+        safe_filename,
+    )
+
     total_bytes = 0
     vectors_stored = False
-
+    storage_uploaded = False
     file_hasher = hashlib.sha256()
 
     try:
         async with aiofiles.open(file_path, "wb") as buffer:
-
             while content := await file.read(UPLOAD_CHUNK_SIZE):
-
                 total_bytes += len(content)
 
                 if total_bytes > MAX_FILE_SIZE:
@@ -623,7 +640,6 @@ async def upload_pdf(
                 detail="The uploaded file is empty.",
             )
 
-        # Verify PDF signature.
         with open(file_path, "rb") as uploaded_file:
             header = uploaded_file.read(1024)
 
@@ -635,10 +651,9 @@ async def upload_pdf(
 
         content_hash = file_hasher.hexdigest()
 
-        # Duplicate detection is scoped to the authenticated user.
         existing_document = get_document_by_hash(
             content_hash,
-            current_user["user_id"],
+            user_id,
         )
 
         if existing_document:
@@ -649,6 +664,11 @@ async def upload_pdf(
                     f"'{existing_document['filename']}'."
                 ),
             )
+
+        # Store original PDF in Supabase when cloud storage is enabled.
+        if cloud_storage:
+            upload_pdf_to_storage(file_path, storage_path)
+            storage_uploaded = True
 
         pages = extract_pdf_text(str(file_path))
 
@@ -673,29 +693,33 @@ async def upload_pdf(
             dense_embeddings,
             sparse_embeddings,
         )
-
         vectors_stored = True
 
-        # Save document ownership along with its metadata.
         save_document(
             document_id=document_id,
             filename=safe_filename,
             total_pages=len(pages),
             total_chunks=len(chunks),
             content_hash=content_hash,
-            user_id=current_user["user_id"],
+            user_id=user_id,
         )
+
+        # Cloud copies are permanent; local copy was only for processing.
+        if cloud_storage:
+            file_path.unlink(missing_ok=True)
 
         logger.info(
             "Document uploaded: document_id=%s user_id=%s",
             document_id,
-            current_user["user_id"],
+            user_id,
         )
 
         send_notification_safely(
-            user_id=current_user["user_id"],
+            user_id=user_id,
             title="Document uploaded",
-            message=f"'{safe_filename}' was successfully uploaded and processed.",
+            message=(
+                f"'{safe_filename}' was successfully uploaded and processed."
+            ),
             notification_type="success",
         )
 
@@ -714,54 +738,45 @@ async def upload_pdf(
             document_id,
             vectors_stored,
         )
+        if storage_uploaded:
+            try:
+                delete_pdf_from_storage(storage_path)
+            except Exception:
+                logger.exception("Failed to clean up uploaded PDF in Storage.")
         raise
 
     except DuplicateDocumentError as exc:
-        cleanup_failed_upload(
-            file_path,
-            document_id,
-            vectors_stored,
-        )
+        cleanup_failed_upload(file_path, document_id, vectors_stored)
+        if storage_uploaded:
+            try:
+                delete_pdf_from_storage(storage_path)
+            except Exception:
+                logger.exception("Failed to clean up uploaded PDF in Storage.")
 
-        raise HTTPException(
-            status_code=409,
-            detail=str(exc),
-        ) from exc
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     except ValueError as exc:
-        cleanup_failed_upload(
-            file_path,
-            document_id,
-            vectors_stored,
-        )
+        cleanup_failed_upload(file_path, document_id, vectors_stored)
+        if storage_uploaded:
+            try:
+                delete_pdf_from_storage(storage_path)
+            except Exception:
+                logger.exception("Failed to clean up uploaded PDF in Storage.")
 
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     except Exception:
-        cleanup_failed_upload(
-            file_path,
-            document_id,
-            vectors_stored,
-        )
+        cleanup_failed_upload(file_path, document_id, vectors_stored)
+        if storage_uploaded:
+            try:
+                delete_pdf_from_storage(storage_path)
+            except Exception:
+                logger.exception("Failed to clean up uploaded PDF in Storage.")
 
-        send_notification_safely(
-            user_id=current_user["user_id"],
-            title="Upload failed",
-            message="Your PDF could not be processed. Please try again.",
-            notification_type="error",
-        )
-
-        logger.exception(
-            "PDF processing failed: document_id=%s",
-            document_id,
-        )
-
+        logger.exception("PDF upload failed for document_id=%s", document_id)
         raise HTTPException(
             status_code=500,
-            detail="PDF processing failed. Please try again.",
+            detail="An error occurred while processing the PDF.",
         )
 
     finally:
@@ -837,15 +852,28 @@ def delete_document(
             detail="Document not found.",
         )
 
+    
     try:
+        user_id = str(current_user["user_id"])
+
+        # Delete the cloud PDF first, if cloud storage is enabled.
+        if is_cloud_storage_enabled():
+            storage_path = build_storage_path(
+                user_id,
+                document_id,
+                document["filename"],
+            )
+            delete_pdf_from_storage(storage_path)
+
+        # Delete vector chunks.
         delete_document_chunks(document_id)
 
+        # Clean up any local copies.
         matching_files = list(
             UPLOAD_DIR.glob(f"{document_id}_*.pdf")
         )
 
         for matching_file in matching_files:
-
             file_path = matching_file.resolve()
 
             if (
@@ -858,9 +886,10 @@ def delete_document(
 
             file_path.unlink()
 
+        # Delete database metadata last.
         deleted = delete_document_metadata(
             document_id,
-            current_user["user_id"],
+            user_id,
         )
 
         if not deleted:
@@ -871,55 +900,46 @@ def delete_document(
         logger.info(
             "Document deleted: document_id=%s user_id=%s",
             document_id,
-            current_user["user_id"],
+            user_id,
         )
 
         send_notification_safely(
-            user_id=current_user["user_id"],
+            user_id=user_id,
             title="Document deleted",
-            message=f"'{document['filename']}' was permanently deleted.",
-            notification_type="info",
+            message=f"'{document['filename']}' was successfully deleted.",
+            notification_type="success",
         )
 
         return {
-            "document_id": document_id,
             "message": "Document deleted successfully.",
         }
 
-    except Exception as exc:
+    except Exception:
         logger.exception(
             "Document deletion failed: document_id=%s",
             document_id,
         )
-
         raise HTTPException(
             status_code=500,
-            detail=(
-                "Document deletion could not be completed. "
-                "Please retry the operation."
-            ),
-        ) from exc
+            detail="Could not completely delete the document.",
+        )
+
 
 
 # --------------------------------------------------
 # Serve Original PDF
 # --------------------------------------------------
 
+
 @app.get("/documents/{document_id}/file")
 def get_document_file(
     document_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    """
-    Serve the original PDF only to its owner.
-    """
-
     document_id = validate_document_id(document_id)
 
-    document = get_document(
-        document_id,
-        current_user["user_id"],
-    )
+    user_id = str(current_user["user_id"])
+    document = get_document(document_id, user_id)
 
     if not document:
         raise HTTPException(
@@ -927,17 +947,40 @@ def get_document_file(
             detail="Document not found.",
         )
 
+    if is_cloud_storage_enabled():
+        storage_path = build_storage_path(
+            user_id,
+            document_id,
+            document["filename"],
+        )
+
+        try:
+            pdf_bytes = download_pdf_from_storage(storage_path)
+        except Exception:
+            logger.exception(
+                "Could not retrieve PDF from Supabase: %s",
+                document_id,
+            )
+            raise HTTPException(
+                status_code=404,
+                detail="Original PDF file could not be found.",
+            )
+
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": (
+                    f'inline; filename="{document["filename"]}"'
+                )
+            },
+        )
+
     matching_files = list(
         UPLOAD_DIR.glob(f"{document_id}_*.pdf")
     )
 
     if len(matching_files) != 1:
-        logger.error(
-            "Expected one PDF for document_id=%s, found %s",
-            document_id,
-            len(matching_files),
-        )
-
         raise HTTPException(
             status_code=404,
             detail="Original PDF file could not be found.",
@@ -949,11 +992,6 @@ def get_document_file(
         file_path.parent != UPLOAD_DIR.resolve()
         or not file_path.is_file()
     ):
-        logger.error(
-            "Invalid PDF file path for document_id=%s",
-            document_id,
-        )
-
         raise HTTPException(
             status_code=404,
             detail="Original PDF file could not be found.",
@@ -1042,32 +1080,73 @@ def locate_evidence(
             ),
         )
 
-    matching_files = list(
-        UPLOAD_DIR.glob(f"{document_id}_*.pdf")
-    )
-
-    if len(matching_files) != 1:
-        raise HTTPException(
-            status_code=404,
-            detail="Original PDF file could not be found.",
+    
+    if is_cloud_storage_enabled():
+        storage_path = build_storage_path(
+            str(current_user["user_id"]),
+            document_id,
+            document["filename"],
         )
 
-    file_path = matching_files[0].resolve()
+        try:
+            pdf_bytes = download_pdf_from_storage(storage_path)
 
-    if (
-        file_path.parent != UPLOAD_DIR.resolve()
-        or not file_path.is_file()
-    ):
-        raise HTTPException(
-            status_code=404,
-            detail="Original PDF file could not be found.",
+            with tempfile.NamedTemporaryFile(
+                suffix=".pdf",
+                delete=False,
+                dir=UPLOAD_DIR,
+            ) as temp_file:
+                temp_file.write(pdf_bytes)
+                file_path = Path(temp_file.name)
+
+            try:
+                boxes = find_multiple_evidence_boxes(
+                    pdf_path=str(file_path),
+                    page_number=request.page,
+                    evidence_passages=request.evidence_passages,
+                )
+            finally:
+                file_path.unlink(missing_ok=True)
+
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception(
+                "Evidence lookup failed for document_id=%s",
+                document_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Could not locate evidence in the original PDF.",
+            )
+
+    else:
+        matching_files = list(
+            UPLOAD_DIR.glob(f"{document_id}_*.pdf")
         )
 
-    boxes = find_multiple_evidence_boxes(
-        pdf_path=str(file_path),
-        page_number=request.page,
-        evidence_passages=request.evidence_passages,
-    )
+        if len(matching_files) != 1:
+            raise HTTPException(
+                status_code=404,
+                detail="Original PDF file could not be found.",
+            )
+
+        file_path = matching_files[0].resolve()
+
+        if (
+            file_path.parent != UPLOAD_DIR.resolve()
+            or not file_path.is_file()
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail="Original PDF file could not be found.",
+            )
+
+        boxes = find_multiple_evidence_boxes(
+            pdf_path=str(file_path),
+            page_number=request.page,
+            evidence_passages=request.evidence_passages,
+        )
 
     return {
         "document_id": document_id,
@@ -1075,6 +1154,7 @@ def locate_evidence(
         "found": bool(boxes),
         "boxes": boxes,
     }
+
 
 
 # --------------------------------------------------

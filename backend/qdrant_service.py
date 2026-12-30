@@ -1,3 +1,4 @@
+
 import os
 import logging
 from pathlib import Path
@@ -12,11 +13,8 @@ from qdrant_client import QdrantClient, models
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
-QDRANT_PATH = Path(
-    os.getenv("DOCUMIND_QDRANT_PATH", str(BASE_DIR / "qdrant_data"))
-)
 
-QDRANT_PATH.mkdir(parents=True, exist_ok=True)
+QDRANT_MODE = os.getenv("QDRANT_MODE", "local").strip().lower()
 
 COLLECTION_NAME = "documind_chunks_hybrid"
 
@@ -25,40 +23,98 @@ BATCH_SIZE = 64
 
 
 # --------------------------------------------------
-# Qdrant Client
+# Qdrant Client Configuration
 # --------------------------------------------------
 
-client = QdrantClient(path=str(QDRANT_PATH))
+if QDRANT_MODE == "cloud":
+
+    QDRANT_URL = os.getenv("QDRANT_URL")
+    QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
+
+    if not QDRANT_URL or not QDRANT_API_KEY:
+        raise ValueError(
+            "QDRANT_URL and QDRANT_API_KEY are required "
+            "when QDRANT_MODE=cloud."
+        )
+
+    client = QdrantClient(
+        url=QDRANT_URL,
+        api_key=QDRANT_API_KEY,
+        timeout=30,
+    )
+
+    logger.info("Using Qdrant Cloud.")
+
+elif QDRANT_MODE == "local":
+
+    QDRANT_PATH = Path(
+        os.getenv(
+            "DOCUMIND_QDRANT_PATH",
+            str(BASE_DIR / "qdrant_data"),
+        )
+    )
+
+    QDRANT_PATH.mkdir(parents=True, exist_ok=True)
+
+    client = QdrantClient(
+        path=str(QDRANT_PATH)
+    )
+
+    logger.info(
+        "Using local Qdrant storage: %s",
+        QDRANT_PATH,
+    )
+
+else:
+    raise ValueError(
+        f"Invalid QDRANT_MODE: {QDRANT_MODE}. "
+        "Use 'local' or 'cloud'."
+    )
 
 
 # --------------------------------------------------
 # Collection Initialization
 # --------------------------------------------------
 
+
 def initialize_collection():
     """
-    Create the collection with dense and sparse vector configurations.
+    Create the collection if needed and ensure that
+    document_id has a keyword payload index.
     """
 
-    if client.collection_exists(COLLECTION_NAME):
-        return
+    if not client.collection_exists(COLLECTION_NAME):
+        client.create_collection(
+            collection_name=COLLECTION_NAME,
+            vectors_config={
+                "dense": models.VectorParams(
+                    size=DENSE_VECTOR_SIZE,
+                    distance=models.Distance.COSINE,
+                )
+            },
+            sparse_vectors_config={
+                "sparse": models.SparseVectorParams(
+                    modifier=models.Modifier.IDF
+                )
+            },
+        )
 
-    client.create_collection(
+        logger.info(
+            "Qdrant collection initialized: %s",
+            COLLECTION_NAME,
+        )
+
+    # Required for document_id filtering in Qdrant Cloud.
+    client.create_payload_index(
         collection_name=COLLECTION_NAME,
-        vectors_config={
-            "dense": models.VectorParams(
-                size=DENSE_VECTOR_SIZE,
-                distance=models.Distance.COSINE,
-            )
-        },
-        sparse_vectors_config={
-            "sparse": models.SparseVectorParams(
-                modifier=models.Modifier.IDF
-            )
-        },
+        field_name="document_id",
+        field_schema=models.PayloadSchemaType.KEYWORD,
+        wait=True,
     )
 
-    logger.info("Qdrant collection initialized: %s", COLLECTION_NAME)
+    logger.info(
+        "Qdrant payload index verified: document_id"
+    )
 
 
 # --------------------------------------------------
@@ -212,10 +268,12 @@ def store_chunks(
 
 if __name__ == "__main__":
 
-    initialize_collection()
+    try:
+        initialize_collection()
 
-    print(
-        f"Qdrant collection '{COLLECTION_NAME}' is ready."
-    )
+        print(
+            f"Qdrant collection '{COLLECTION_NAME}' is ready."
+        )
 
-    client.close()
+    finally:
+        client.close()
